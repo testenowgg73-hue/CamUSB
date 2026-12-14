@@ -1,11 +1,16 @@
 package com.webcamusb;
 
 import android.app.Activity;
+import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.graphics.YuvImage;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.hardware.Camera;
 import android.os.Bundle;
+import android.os.Handler;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -30,18 +35,41 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
 
     static final int PORT = 8080;
 
+    // cores
+    static final int C_BG = 0xFF000000;
+    static final int C_PANEL = 0xCC14161F;
+    static final int C_BTN = 0xFF2A2F3F;
+    static final int C_BTN_PRESSED = 0xFF4F8CFF;
+    static final int C_TEXT = 0xFFFFFFFF;
+    static final int C_MUTED = 0xFF9AA3B8;
+    static final int C_GREEN = 0xFF3DDC84;
+    static final int C_ORANGE = 0xFFFFB020;
+    static final int C_RED = 0xFFFF5252;
+
     private Camera camera;
     private int camId = 0;
     private boolean surfaceReady = false;
     private SurfaceHolder holder;
-    private TextView status;
 
+    // UI
+    private float density;
+    private FrameLayout root;
+    private SurfaceView surfaceView;
+    private View dot;
+    private TextView tvInfo, tvConn, tvHint;
+    private Button btnCam, btnRot, btnMirror, btnRes, btnQual;
+    private LinearLayout topBar, bottomBar;
+    private boolean overlayVisible = true;
+    private final Handler handler = new Handler();
+
+    private volatile String error = null;
     private int rotation = 0;      // 0, 90, 180, 270 (aplicado ao stream)
     private boolean mirror = false;
     private int quality = 75;
     private int sizeIndex = -1;
     private List<Camera.Size> sizes = new ArrayList<Camera.Size>();
     private int curW, curH;
+    private int dispOrientation = 0;
 
     private MjpegServer server;
 
@@ -53,7 +81,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private Thread encThread;
     private long fpsStart = 0;
     private int fpsCount = 0;
-    private String fpsText = "";
+    private volatile String fpsText = "";
+    private volatile long lastFrameTime = 0;
+
+    private final Runnable ticker = new Runnable() {
+        public void run() {
+            refreshUi();
+            handler.postDelayed(this, 1000);
+        }
+    };
+
+    private int dp(int v) { return (int) (v * density + 0.5f); }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -61,50 +99,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                 | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        density = getResources().getDisplayMetrics().density;
 
-        FrameLayout root = new FrameLayout(this);
-        SurfaceView sv = new SurfaceView(this);
-        sv.getHolder().addCallback(this);
-        root.addView(sv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root = new FrameLayout(this);
+        root.setBackgroundColor(C_BG);
 
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackgroundColor(0xAA000000);
+        surfaceView = new SurfaceView(this);
+        surfaceView.getHolder().addCallback(this);
+        surfaceView.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleOverlay(); }
+        });
+        root.addView(surfaceView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
 
-        status = new TextView(this);
-        status.setTextColor(0xFFFFFFFF);
-        status.setTextSize(14);
-        status.setPadding(16, 8, 16, 4);
-        panel.addView(status);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(makeButton("Trocar camera", new View.OnClickListener() {
-            public void onClick(View v) { switchCamera(); }
-        }));
-        row.addView(makeButton("Girar", new View.OnClickListener() {
-            public void onClick(View v) { rotation = (rotation + 90) % 360; updateStatus(); }
-        }));
-        row.addView(makeButton("Espelhar", new View.OnClickListener() {
-            public void onClick(View v) { mirror = !mirror; updateStatus(); }
-        }));
-        row.addView(makeButton("Resolucao", new View.OnClickListener() {
-            public void onClick(View v) { nextSize(); }
-        }));
-        row.addView(makeButton("Qualidade", new View.OnClickListener() {
-            public void onClick(View v) {
-                quality = quality >= 90 ? 40 : quality + 15;
-                if (quality > 90) quality = 90;
-                updateStatus();
-            }
-        }));
-        panel.addView(row);
-
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
-        root.addView(panel, lp);
+        buildTopBar();
+        buildBottomBar();
         setContentView(root);
 
         server = new MjpegServer(PORT);
@@ -116,24 +126,206 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         encThread.start();
     }
 
+    // ---------------- interface ----------------
+
+    private GradientDrawable rounded(int color, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private void buildTopBar() {
+        topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundDrawable(rounded(C_PANEL, 14));
+        topBar.setPadding(dp(14), dp(10), dp(16), dp(10));
+
+        dot = new View(this);
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(C_ORANGE);
+        dot.setBackgroundDrawable(d);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(12), dp(12));
+        dlp.setMargins(0, 0, dp(10), 0);
+        topBar.addView(dot, dlp);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("Webcam USB");
+        title.setTextColor(C_TEXT);
+        title.setTextSize(16);
+        title.setTypeface(null, Typeface.BOLD);
+        texts.addView(title);
+
+        tvConn = new TextView(this);
+        tvConn.setTextColor(C_TEXT);
+        tvConn.setTextSize(13);
+        texts.addView(tvConn);
+
+        tvInfo = new TextView(this);
+        tvInfo.setTextColor(C_MUTED);
+        tvInfo.setTextSize(12);
+        texts.addView(tvInfo);
+
+        topBar.addView(texts);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.LEFT);
+        lp.setMargins(dp(16), dp(16), 0, 0);
+        root.addView(topBar, lp);
+    }
+
+    private void buildBottomBar() {
+        bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.VERTICAL);
+        bottomBar.setBackgroundDrawable(rounded(C_PANEL, 18));
+        bottomBar.setPadding(dp(12), dp(12), dp(12), dp(10));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+
+        btnCam = makeButton("Trocar camera", new View.OnClickListener() {
+            public void onClick(View v) { switchCamera(); }
+        });
+        btnRot = makeButton("Girar", new View.OnClickListener() {
+            public void onClick(View v) { rotation = (rotation + 90) % 360; refreshUi(); }
+        });
+        btnMirror = makeButton("Espelhar", new View.OnClickListener() {
+            public void onClick(View v) { mirror = !mirror; refreshUi(); }
+        });
+        btnRes = makeButton("Resolucao", new View.OnClickListener() {
+            public void onClick(View v) { nextSize(); }
+        });
+        btnQual = makeButton("Qualidade", new View.OnClickListener() {
+            public void onClick(View v) {
+                quality = quality >= 90 ? 45 : quality + 15;
+                refreshUi();
+            }
+        });
+        row.addView(btnCam);
+        row.addView(btnRot);
+        row.addView(btnMirror);
+        row.addView(btnRes);
+        row.addView(btnQual);
+        bottomBar.addView(row);
+
+        tvHint = new TextView(this);
+        tvHint.setTextColor(C_MUTED);
+        tvHint.setTextSize(12);
+        tvHint.setGravity(Gravity.CENTER);
+        tvHint.setPadding(0, dp(8), 0, 0);
+        tvHint.setText("No PC: adb forward tcp:" + PORT + " tcp:" + PORT
+                + "   →   http://localhost:" + PORT + "/      (toque na imagem para ocultar os controles)");
+        bottomBar.addView(tvHint);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.setMargins(dp(16), 0, dp(16), dp(16));
+        root.addView(bottomBar, lp);
+    }
+
     private Button makeButton(String text, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(text);
+        b.setTextColor(C_TEXT);
+        b.setTextSize(13);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setSingleLine(true);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        StateListDrawable sl = new StateListDrawable();
+        sl.addState(new int[]{android.R.attr.state_pressed}, rounded(C_BTN_PRESSED, 12));
+        sl.addState(new int[]{}, rounded(C_BTN, 12));
+        b.setBackgroundDrawable(sl);
         b.setOnClickListener(l);
-        b.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        b.setLayoutParams(lp);
         return b;
     }
 
-    // ---------------- camera ----------------
+    private void toggleOverlay() {
+        overlayVisible = !overlayVisible;
+        int v = overlayVisible ? View.VISIBLE : View.GONE;
+        topBar.setVisibility(v);
+        bottomBar.setVisibility(v);
+    }
+
+    private void setDotColor(int color) {
+        ((GradientDrawable) dot.getBackground()).setColor(color);
+        dot.invalidate();
+    }
+
+    /** Atualiza textos/indicadores. Pode ser chamado de qualquer thread. */
+    private void refreshUi() {
+        runOnUiThread(new Runnable() {
+            public void run() { applyUi(); }
+        });
+    }
+
+    private void applyUi() {
+        if (tvConn == null) return;
+        int clients = server != null ? server.getClients() : 0;
+        boolean live = System.currentTimeMillis() - lastFrameTime < 2500;
+
+        if (error != null) {
+            setDotColor(C_RED);
+            tvConn.setText(error);
+            tvInfo.setText("");
+        } else if (!live) {
+            setDotColor(C_ORANGE);
+            tvConn.setText("Iniciando camera...");
+            tvInfo.setText("");
+        } else if (clients > 0) {
+            setDotColor(C_GREEN);
+            tvConn.setText("PC conectado");
+            tvInfo.setText(curW + "x" + curH + "  •  " + fpsText);
+        } else {
+            setDotColor(C_ORANGE);
+            tvConn.setText("Aguardando o PC");
+            tvInfo.setText(curW + "x" + curH + "  •  porta " + PORT);
+        }
+
+        btnRot.setText("Girar " + rotation + "°");
+        btnMirror.setText(mirror ? "Espelho: sim" : "Espelho: nao");
+        btnRes.setText(curW > 0 ? curW + "x" + curH : "Resolucao");
+        btnQual.setText("Qualidade " + quality + "%");
+    }
+
+    /** Ajusta a area do preview para manter a proporcao da imagem (sem esticar). */
+    private void fitPreview() {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                int rw = root.getWidth(), rh = root.getHeight();
+                if (rw == 0 || rh == 0 || curW == 0 || curH == 0) return;
+                boolean swap = dispOrientation == 90 || dispOrientation == 270;
+                float aspect = swap ? (float) curH / curW : (float) curW / curH;
+                int w = rw, h = (int) (rw / aspect);
+                if (h > rh) { h = rh; w = (int) (rh * aspect); }
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.CENTER);
+                surfaceView.setLayoutParams(lp);
+            }
+        });
+    }
+
+    // ---------------- ciclo de vida / camera ----------------
 
     @Override
     protected void onResume() {
         super.onResume();
+        handler.post(ticker);
         if (surfaceReady) openCamera();
     }
 
     @Override
     protected void onPause() {
+        handler.removeCallbacks(ticker);
         closeCamera();
         super.onPause();
     }
@@ -163,7 +355,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         closeCamera();
         try {
             int n = Camera.getNumberOfCameras();
-            if (n == 0) { setStatus("Nenhuma camera encontrada."); return; }
+            if (n == 0) { error = "Nenhuma camera encontrada"; refreshUi(); return; }
             if (camId >= n) camId = 0;
             camera = Camera.open(camId);
             Camera.Parameters p = camera.getParameters();
@@ -194,14 +386,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             camera.setParameters(p);
             curW = sz.width; curH = sz.height;
 
-            camera.setDisplayOrientation(displayOrientation());
+            dispOrientation = displayOrientation();
+            camera.setDisplayOrientation(dispOrientation);
             camera.setPreviewDisplay(holder);
             camera.setPreviewCallback(this);
             camera.startPreview();
-            updateStatus();
+            error = null;
+            fitPreview();
+            refreshUi();
         } catch (Exception e) {
-            setStatus("Erro ao abrir camera: " + e);
+            error = "Erro ao abrir a camera";
             closeCamera();
+            refreshUi();
         }
     }
 
@@ -227,7 +423,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
 
     private void switchCamera() {
         int n = Camera.getNumberOfCameras();
-        if (n < 2) { setStatus("Este tablet so tem uma camera."); return; }
+        if (n < 2) { error = "Este tablet so tem uma camera"; refreshUi(); return; }
         camId = (camId + 1) % n;
         sizeIndex = -1;
         openCamera();
@@ -277,13 +473,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                 img.compressToJpeg(new Rect(0, 0, w, h), quality, bos);
                 server.publish(bos.toByteArray());
 
-                fpsCount++;
                 long now = System.currentTimeMillis();
+                lastFrameTime = now;
+                fpsCount++;
                 if (fpsStart == 0) fpsStart = now;
                 if (now - fpsStart >= 1000) {
                     fpsText = (fpsCount * 1000 / (now - fpsStart)) + " fps";
                     fpsCount = 0; fpsStart = now;
-                    updateStatus();
                 }
             } catch (Throwable t) {
                 // ignora frame ruim
@@ -342,21 +538,5 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                 a[q] = t0; a[q + 1] = t1;
             }
         }
-    }
-
-    // ---------------- status ----------------
-
-    private void setStatus(final String s) {
-        runOnUiThread(new Runnable() {
-            public void run() { status.setText(s); }
-        });
-    }
-
-    private void updateStatus() {
-        setStatus("Servindo em localhost:" + PORT + "  |  " + curW + "x" + curH
-                + "  rot " + rotation + (mirror ? "  espelhado" : "")
-                + "  q" + quality + "  " + fpsText
-                + "\nNo PC: adb forward tcp:" + PORT + " tcp:" + PORT
-                + "  ->  http://localhost:" + PORT + "/");
     }
 }

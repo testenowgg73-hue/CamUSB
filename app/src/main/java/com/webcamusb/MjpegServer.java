@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Servidor HTTP minimo (apenas loopback) que serve MJPEG. */
 public class MjpegServer extends Thread {
@@ -14,6 +15,7 @@ public class MjpegServer extends Thread {
     private ServerSocket ss;
     private volatile boolean running = true;
 
+    private final AtomicInteger clients = new AtomicInteger(0);
     private final Object lock = new Object();
     private byte[] frame;
     private long seq = 0;
@@ -30,6 +32,9 @@ public class MjpegServer extends Thread {
             lock.notifyAll();
         }
     }
+
+    /** Quantidade de PCs assistindo o stream agora. */
+    public int getClients() { return clients.get(); }
 
     public void shutdown() {
         running = false;
@@ -91,7 +96,12 @@ public class MjpegServer extends Thread {
             if (q >= 0) path = path.substring(0, q);
 
             if (path.equals("/video") || path.equals("/stream") || path.equals("/mjpeg")) {
-                streamMjpeg(out);
+                clients.incrementAndGet();
+                try {
+                    streamMjpeg(out);
+                } finally {
+                    clients.decrementAndGet();
+                }
             } else if (path.equals("/snapshot.jpg") || path.equals("/snapshot")) {
                 byte[] f = waitFrame(-1, 5000);
                 if (f == null) {

@@ -1,5 +1,7 @@
 package com.webcamusb;
 
+import android.util.Log;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -44,11 +46,24 @@ public class MjpegServer extends Thread {
 
     @Override
     public void run() {
-        try {
-            ss = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
-        } catch (IOException e) {
+        IOException last = null;
+        for (int i = 0; i < 20 && running; i++) {
+            try {
+                ServerSocket t = new ServerSocket();
+                t.setReuseAddress(true);
+                t.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 8);
+                ss = t;
+                break;
+            } catch (IOException e) {
+                last = e;
+                try { Thread.sleep(500); } catch (InterruptedException ie) { return; }
+            }
+        }
+        if (ss == null) {
+            Log.e("WebcamUSB", "Falha ao abrir a porta " + port, last);
             return;
         }
+        Log.i("WebcamUSB", "Servidor ouvindo em 127.0.0.1:" + port);
         while (running) {
             try {
                 final Socket s = ss.accept();
@@ -121,7 +136,7 @@ public class MjpegServer extends Thread {
                 writeText(out, "200 OK", "text/html; charset=utf-8", html);
             }
         } catch (IOException e) {
-            // cliente desconectou
+            Log.i("WebcamUSB", "Cliente desconectou: " + e.getMessage());
         } finally {
             try { s.close(); } catch (IOException e) { }
         }
